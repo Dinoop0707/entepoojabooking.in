@@ -1,0 +1,113 @@
+{% extends 'home.html' %}
+{% block title %}Admin Sign In{% endblock %}
+{% block content %}
+{{ super() }}
+
+<style>
+  /* The admin popup uses the very same classes as the customer OTP modal.
+     It is visible on initial render, without waiting for any JavaScript. */
+  #ep-admin-login-overlay {
+    display: flex !important;
+    position: fixed;
+    inset: 0;
+    z-index: 10001;
+  }
+  #ep-admin-login-overlay .ep-auth-close {
+    text-decoration: none;
+    line-height: 1;
+  }
+  #ep-admin-login-title:focus { outline: none; }
+</style>
+
+<!-- ADMIN_LOGIN_POPUP_V2 -->
+<div id="ep-admin-login-overlay" class="ep-auth-overlay">
+  <div class="ep-auth-dialog" id="ep-admin-login-modal" role="dialog"
+       aria-modal="true" aria-labelledby="ep-admin-login-title"
+       aria-describedby="ep-admin-login-description" tabindex="-1">
+    <a href="{{ url_for('home') }}" id="ep-admin-login-close"
+       class="ep-auth-close" aria-label="Close admin sign in">×</a>
+
+    <div class="ep-auth-eyebrow">WELCOME BACK · ADMIN</div>
+    <h2 id="ep-admin-login-title">Admin sign in</h2>
+    <p class="ep-auth-subtitle" id="ep-admin-login-description">
+      Sign in to manage {{ brand.BRAND_NAME }} bookings and priests.
+    </p>
+
+    {% with messages=get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+        <div class="ep-auth-alert" role="alert">{{ message }}</div>
+      {% endfor %}
+    {% endwith %}
+
+    <form class="ep-auth-form" method="post" action="{{ url_for('admin_login') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+      <label for="ep-admin-email">Admin username (email)
+        <input id="ep-admin-email" name="email" type="email"
+               autocomplete="username" maxlength="254"
+               value="{{ request.form.get('email', '') }}"
+               placeholder="Enter admin email" required>
+      </label>
+
+      <label for="ep-admin-password">Password
+        <input id="ep-admin-password" name="password" type="password"
+               autocomplete="current-password"
+               placeholder="Enter password" required>
+      </label>
+
+      <button class="ep-auth-primary" type="submit">Sign in →</button>
+    </form>
+
+    <p class="ep-auth-footnote">Secure admin access · For authorised administrators only.</p>
+  </div>
+</div>
+
+<script>
+(function () {
+  var overlay = document.getElementById('ep-admin-login-overlay');
+  var modal = document.getElementById('ep-admin-login-modal');
+  var closeLink = document.getElementById('ep-admin-login-close');
+  if (!overlay || !modal || !closeLink) return;
+  function closeAdmin() { window.location.assign(closeLink.href); }
+  function setup() {
+    document.body.classList.add('ep-auth-open');
+    // Keep background controls out of the tab order without touching the form.
+    var node = overlay;
+    while (node && node !== document.body) {
+      var parent = node.parentElement;
+      if (!parent) break;
+      Array.prototype.forEach.call(parent.children, function (sibling) {
+        if (sibling !== node && !/^(SCRIPT|STYLE|LINK)$/.test(sibling.tagName)) {
+          sibling.setAttribute('inert', '');
+        }
+      });
+      node = parent;
+    }
+    modal.focus();
+  }
+  overlay.addEventListener('click', function (event) {
+    if (event.target === overlay) closeAdmin();
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeAdmin();
+    } else if (event.key === 'Tab') {
+      var controls = modal.querySelectorAll('a[href], input:not([type="hidden"]), button:not([disabled])');
+      var first = controls[0], last = controls[controls.length - 1];
+      if (!first || !last) return;
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === modal)) {
+        event.preventDefault(); last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault(); first.focus();
+      }
+    }
+  });
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', setup, {once:true});
+  } else {
+    setup();
+  }
+})();
+</script>
+{% endblock %}

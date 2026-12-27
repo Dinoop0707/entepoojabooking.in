@@ -1,10 +1,12 @@
 """Kerala pooja booking concept - local Flask demo. No live priest availability or payments."""
 import os, sqlite3, uuid, secrets, hmac, time, re, hashlib, logging
+import json, sys, getpass, tempfile, warnings
 from urllib.parse import urlsplit
 from datetime import datetime
 from pathlib import Path
 from flask import Flask, render_template, request, redirect, url_for, flash, abort, session, g, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
+from functools import wraps
 import constants as site_config
 
 ROOT = Path(__file__).resolve().parent
@@ -36,6 +38,11 @@ def init_db():
   columns=[row[1] for row in con.execute('PRAGMA table_info(booking_requests)')]
   if 'user_id' not in columns: con.execute('ALTER TABLE booking_requests ADD COLUMN user_id INTEGER')
   if 'estimated_price' not in columns: con.execute('ALTER TABLE booking_requests ADD COLUMN estimated_price INTEGER')
+  con.execute('''CREATE TABLE IF NOT EXISTS priests (id INTEGER PRIMARY KEY AUTOINCREMENT, full_name TEXT NOT NULL, phone TEXT NOT NULL, email TEXT, district TEXT NOT NULL, locality TEXT NOT NULL, experience_years INTEGER NOT NULL DEFAULT 0, languages TEXT, specializations TEXT NOT NULL, bio TEXT, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','verified','rejected')), source TEXT NOT NULL DEFAULT 'self_registration', created_at TEXT NOT NULL, reviewed_at TEXT)''')
+  con.execute('CREATE INDEX IF NOT EXISTS idx_priests_status ON priests(status)')
+  columns=[r[1] for r in con.execute('PRAGMA table_info(booking_requests)')]
+  if 'status' not in columns: con.execute("ALTER TABLE booking_requests ADD COLUMN status TEXT NOT NULL DEFAULT 'Request received'")
+  if 'assigned_priest_id' not in columns: con.execute('ALTER TABLE booking_requests ADD COLUMN assigned_priest_id INTEGER')
 
 @app.context_processor
 def common():
@@ -280,7 +287,175 @@ def how(): return render_template('how.html',active='how')
 def about(): return render_template('about.html',active='about')
 
 @app.get('/priests')
-def priests(): return render_template('priests.html',active='priests')
+def priests():
+ init_db()
+ with sqlite3.connect(DB) as con:
+  con.row_factory=sqlite3.Row
+  verified=con.execute("SELECT * FROM priests WHERE status='verified' ORDER BY full_name").fetchall()
+ return render_template('priests.html',active='priests',verified=verified)
+
+@app.route('/priests/register',methods=['GET','POST'])
+def priest_register():
+ if request.method=='POST':
+  f=request.form
+  name=f.get('full_name','').strip(); phone=_phone(f.get('phone')); district=f.get('district',''); locality=f.get('locality','').strip(); spec=f.get('specializations','').strip()
+  try: years=int(f.get('experience_years','0'))
+  except ValueError: years=-1
+  if not (2<=len(name)<=100 and phone and district in DISTRICTS and 2<=len(locality)<=100 and 2<=len(spec)<=500 and 0<=years<=80):
+   flash('Please complete all required fields correctly.','error');return redirect(url_for('priest_register'))
+  init_db()
+  with sqlite3.connect(DB) as con:
+   if con.execute("SELECT 1 FROM priests WHERE phone=? AND status IN ('pending','verified')",(phone,)).fetchone():
+    flash('A pending or verified profile already exists for this phone number.','error');return redirect(url_for('priest_register'))
+   con.execute('INSERT INTO priests(full_name,phone,email,district,locality,experience_years,languages,specializations,bio,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',(name,phone,f.get('email','').strip()[:254],district,locality,years,f.get('languages','').strip()[:200],spec,f.get('bio','').strip()[:1200],datetime.now().isoformat(timespec='seconds')))
+  flash('Your priest registration was submitted for admin review.','success');return redirect(url_for('priests'))
+ return render_template('priest_register.html',active='priests')
+
+# Admin access is separate from public OTP authentication.
+# Local test credentials live outside the Git repository and are stored hashed.
+def _local_admin_path():
+ return Path.home() / '.entepooja' / 'admin_credentials.json'
+
+def _is_local_admin_request():
+ return (
+  not app.config.get('SESSION_COOKIE_SECURE')
+  and request.remote_addr in ('127.0.0.1','::1','::ffff:127.0.0.1')
+  and urlsplit(request.host_url).hostname in ('localhost','127.0.0.1','::1')
+  and not any(request.headers.get(header) for header in ('Forwarded','X-Forwarded-For','X-Forwarded-Host'))
+ )
+
+def _read_local_admin():
+ try:
+  data=json.loads(_local_admin_path().read_text(encoding='utf-8'))
+  if isinstance(data,dict) and isinstance(data.get('email'),str) and isinstance(data.get('password_hash'),str):
+   if data['email'] and data['password_hash']: return data
+ except (OSError,ValueError):
+  pass
+ return None
+
+def _setup_local_admin():
+ print('EntePooja local admin setup (localhost only).')
+ email=input('Admin email: ').strip().lower()
+ if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email):
+  print('Please enter a valid email address.');return 1
+ try:
+  # Fail rather than echoing a password on terminals without secure input.
+  with warnings.catch_warnings():
+   warnings.simplefilter('error',getpass.GetPassWarning)
+   password=getpass.getpass('New password (at least 12 characters): ')
+   confirmation=getpass.getpass('Confirm password: ')
+ except (getpass.GetPassWarning,EOFError):
+  print('Run this command in an interactive terminal.');return 1
+ if len(password)<12 or password!=confirmation:
+  print('Passwords must match and contain at least 12 characters.');return 1
+ path=_local_admin_path()
+ path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+ data={'email':email,'password_hash':generate_password_hash(password)}
+ temp_path=None
+ try:
+  with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,delete=False) as f:
+   temp_path=Path(f.name)
+   json.dump(data,f)
+  os.replace(temp_path,path)
+ finally:
+  if temp_path is not None: temp_path.unlink(missing_ok=True)
+ print('Local admin configured. Start Flask and sign in with the email and password you just entered.')
+ return 0
+
+def _admin_credentials_valid(email,password):
+ email=email.strip().lower()
+ if _is_local_admin_request():
+  local=_read_local_admin()
+  if local:
+   email_matches=hmac.compare_digest(email.encode('utf-8'),local['email'].encode('utf-8'))
+   try:
+    password_matches=check_password_hash(local['password_hash'],password)
+   except (ValueError,TypeError):
+    password_matches=False
+   return email_matches and password_matches, True, True
+ expected_email=os.environ.get('ADMIN_EMAIL','').strip().lower()
+ expected_password=os.environ.get('ADMIN_PASSWORD','')
+ configured=bool(expected_email and len(expected_password)>=12)
+ valid=configured and hmac.compare_digest(email.encode('utf-8'),expected_email.encode('utf-8')) and hmac.compare_digest(password.encode('utf-8'),expected_password.encode('utf-8'))
+ return valid, configured, False
+
+def admin_required(view):
+ @wraps(view)
+ def inner(*args,**kwargs):
+  if not session.get('admin_authenticated'): return redirect(url_for('admin_login'))
+  if session.get('admin_local_only') and not _is_local_admin_request():
+   session.clear();return redirect(url_for('admin_login'))
+  return view(*args,**kwargs)
+ return inner
+
+@app.route('/admin/login',methods=['GET','POST'])
+def admin_login():
+ if request.method=='POST':
+  valid,configured,local_only=_admin_credentials_valid(request.form.get('email',''),request.form.get('password',''))
+  if valid:
+   session.clear();session['admin_authenticated']=True;session['admin_local_only']=local_only;session['csrf_token']=secrets.token_urlsafe(32)
+   return redirect(url_for('admin_dashboard'))
+  if not configured and _is_local_admin_request():
+   flash('Local admin access is not configured. Run python app.py --setup-admin in your terminal.','error')
+  else:
+   flash('Invalid admin credentials or admin access not configured.','error')
+ return render_template('admin_login.html',active='admin')
+
+@app.post('/admin/logout')
+@admin_required
+def admin_logout():
+ session.clear();return redirect(url_for('home'))
+
+@app.get('/admin')
+@admin_required
+def admin_dashboard():
+ init_db()
+ with sqlite3.connect(DB) as con:
+  con.row_factory=sqlite3.Row
+  counts={key:con.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for key,table in [('customers','users'),('bookings','booking_requests'),('cart_orders','booking_orders'),('priests','priests')]}
+  counts['pending_priests']=con.execute("SELECT COUNT(*) FROM priests WHERE status='pending'").fetchone()[0]
+  priests=con.execute("SELECT * FROM priests ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'verified' THEN 1 ELSE 2 END, created_at DESC").fetchall()
+  bookings=con.execute('SELECT b.*,p.full_name AS priest_name FROM booking_requests b LEFT JOIN priests p ON p.id=b.assigned_priest_id ORDER BY b.created_at DESC LIMIT 200').fetchall()
+  orders=con.execute('SELECT * FROM booking_orders ORDER BY created_at DESC LIMIT 100').fetchall()
+  customers=con.execute('SELECT id,full_name,email,phone,created_at FROM users ORDER BY id DESC LIMIT 100').fetchall()
+ return render_template('admin_dashboard.html',active='admin',counts=counts,priests=priests,bookings=bookings,orders=orders,customers=customers)
+
+@app.post('/admin/priests/add')
+@admin_required
+def admin_add_priest():
+ f=request.form; name=f.get('full_name','').strip();phone=_phone(f.get('phone'));district=f.get('district','');locality=f.get('locality','').strip();spec=f.get('specializations','').strip()
+ try: years=int(f.get('experience_years','0'))
+ except ValueError: years=-1
+ if not (2<=len(name)<=100 and phone and district in DISTRICTS and 2<=len(locality)<=100 and 2<=len(spec)<=500 and 0<=years<=80):
+  flash('Invalid priest details.','error');return redirect(url_for('admin_dashboard'))
+ with sqlite3.connect(DB) as con:
+  con.execute("INSERT INTO priests(full_name,phone,email,district,locality,experience_years,languages,specializations,bio,status,source,created_at,reviewed_at) VALUES(?,?,?,?,?,?,?,?,?,'verified','admin',?,?)",(name,phone,f.get('email','').strip()[:254],district,locality,years,f.get('languages','').strip()[:200],spec,f.get('bio','').strip()[:1200],datetime.now().isoformat(timespec='seconds'),datetime.now().isoformat(timespec='seconds')))
+ flash('Verified priest added.','success');return redirect(url_for('admin_dashboard'))
+
+@app.post('/admin/priests/<int:priest_id>/status')
+@admin_required
+def admin_priest_status(priest_id):
+ status=request.form.get('status')
+ if status not in ('verified','rejected','pending'): abort(400)
+ with sqlite3.connect(DB) as con:
+  result=con.execute('UPDATE priests SET status=?,reviewed_at=? WHERE id=?',(status,datetime.now().isoformat(timespec='seconds'),priest_id))
+  if not result.rowcount: abort(404)
+ flash('Priest status updated.','success');return redirect(url_for('admin_dashboard'))
+
+@app.post('/admin/bookings/<reference>/update')
+@admin_required
+def admin_booking_update(reference):
+ status=request.form.get('status')
+ if status not in ('Request received','Reviewing','Assigned','Confirmed','Completed','Cancelled'): abort(400)
+ priest=request.form.get('assigned_priest_id','').strip()
+ with sqlite3.connect(DB) as con:
+  if priest:
+   if not priest.isdecimal() or not con.execute("SELECT 1 FROM priests WHERE id=? AND status='verified'",(int(priest),)).fetchone(): abort(400)
+  result=con.execute('UPDATE booking_requests SET status=?,assigned_priest_id=? WHERE reference=?',(status,int(priest) if priest else None,reference))
+  if not result.rowcount: abort(404)
+ flash('Booking updated.','success');return redirect(url_for('admin_dashboard'))
+
 
 if __name__=='__main__':
+ if '--setup-admin' in sys.argv: sys.exit(_setup_local_admin())
  init_db();app.run(debug=os.environ.get('FLASK_DEBUG')=='1',port=int(os.environ.get('PORT','5000')))

@@ -24,7 +24,7 @@
 <circle class="spark" cx="43" cy="62" r="2.5" fill="#d49b4e"/>
 <circle class="spark two" cx="85" cy="76" r="2" fill="#d49b4e"/>
 </g>
-<text class="word" x="170" y="111">EntePooja</text>
-<path d="M172 128 H560" stroke="#d8bf9a" stroke-width="1"/>
-<text class="sub" x="174" y="154">SACRED RITUALS, SIMPLY ARRANGED</text>
+<text class="word" x="170" y="156">EntePooja</text>
+<path d="M172 173 H560" stroke="#d8bf9a" stroke-width="1"/>
+<text class="sub" x="174" y="199">SACRED RITUALS, SIMPLY ARRANGED</text>
 </svg>

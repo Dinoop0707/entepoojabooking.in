@@ -1,4 +1,4 @@
-# EntePooja - Kerala Pooja Booking (Flask Demo)
+q# EntePooja - Kerala Pooja Booking (Flask Demo)
 
 A responsive Flask prototype with homepage, service discovery, detail pages, booking requests, user registration, login, account page and logout.
 
